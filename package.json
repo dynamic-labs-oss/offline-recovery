@@ -10,6 +10,7 @@
     "url": "https://github.com/dynamic-labs-oss/offline-recovery.git"
   },
   "type": "module",
+  "packageManager": "pnpm@11.0.9",
   "scripts": {
     "dev": "vite",
     "build": "tsc -b && vite build",
@@ -38,17 +39,5 @@
     "vite": "7.3.6",
     "vite-plugin-top-level-await": "1.6.0",
     "vitest": "4.1.9"
-  },
-  "pnpm": {
-    "overrides": {
-      "caniuse-lite": "1.0.30001797",
-      "node-releases": "2.0.49",
-      "electron-to-chromium": "1.5.380"
-    },
-    "onlyBuiltDependencies": [
-      "@swc/core",
-      "esbuild",
-      "tsl-apple-cloudkit"
-    ]
   }
 }
