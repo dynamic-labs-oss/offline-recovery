@@ -2,12 +2,9 @@
  * Decryption utilities for Dynamic wallet encrypted shares.
  * Supports PBKDF2 (v1/v2) and Argon2id (v3) key derivation with AES-GCM.
  *
- * Key-derivation parameters are determined solely by the envelope `version`
- * field, mirroring the SDK's `ENCRYPTION_VERSIONS` table in
- * @dynamic-labs-wallet/core. The SDK's own `decryptData` ignores the file's
- * `metadata.encryption` block during decryption (it's informational only), so
- * we key off `version` too — this stays compatible with SDK-produced files even
- * if metadata ever drifts from the version's constants.
+ * KDF parameters are read from the file's `metadata.encryption` block when present
+ * (Argon2id work factors and the PBKDF2 iteration count), falling back to the
+ * version constants in `ENCRYPTION_VERSIONS` that mirror the SDK's table.
  */
 
 interface KdfConfig {
@@ -19,10 +16,10 @@ interface KdfConfig {
 }
 
 export interface Argon2Params {
-  parallelism: number;
-  iterations: number;
-  memorySize: number;
-  hashLength: number;
+  parallelism?: number;
+  iterations?: number;
+  memorySize?: number;
+  hashLength?: number;
 }
 
 /** Mirror of the SDK's ENCRYPTION_VERSIONS (protocol constants). */
@@ -46,7 +43,8 @@ export async function decryptData(
   password: string,
   salt: string,
   iv: string,
-  version: string
+  version: string,
+  argon2Params?: Argon2Params
 ): Promise<string> {
   const encryptedBuffer = Uint8Array.from(atob(encryptedData), (c) => c.charCodeAt(0));
   const saltBuffer = Uint8Array.from(atob(salt), (c) => c.charCodeAt(0));
@@ -58,14 +56,19 @@ export async function decryptData(
 
   if (config.keyDerivation === "Argon2id") {
     const params: Argon2Params = {
-      parallelism: config.parallelism!,
-      iterations: config.iterations,
-      memorySize: config.memorySize!,
-      hashLength: config.hashLength!,
+      parallelism: argon2Params?.parallelism ?? config.parallelism!,
+      iterations: argon2Params?.iterations ?? config.iterations,
+      memorySize: argon2Params?.memorySize ?? config.memorySize!,
+      hashLength: argon2Params?.hashLength ?? config.hashLength!,
     };
     const keyBytes = await deriveKeyArgon2id(password, saltBuffer, params);
     key = await crypto.subtle.importKey("raw", keyBytes, { name: "AES-GCM" }, false, ["decrypt"]);
   } else {
+    const metadataIterations =
+      argon2Params?.iterations != null && argon2Params.iterations >= 1000
+        ? argon2Params.iterations
+        : undefined;
+    const iterations = metadataIterations ?? config.iterations;
     const passwordKey = await crypto.subtle.importKey(
       "raw",
       new TextEncoder().encode(password),
@@ -74,7 +77,7 @@ export async function decryptData(
       ["deriveKey"]
     );
     key = await crypto.subtle.deriveKey(
-      { name: "PBKDF2", salt: saltBuffer, iterations: config.iterations, hash: "SHA-256" },
+      { name: "PBKDF2", salt: saltBuffer, iterations, hash: "SHA-256" },
       passwordKey,
       { name: "AES-GCM", length: 256 },
       false,
@@ -101,6 +104,7 @@ async function deriveKeyArgon2id(
   salt: Uint8Array,
   params: Argon2Params
 ): Promise<ArrayBuffer> {
+  const { parallelism = 2, iterations = 3, memorySize = 65536, hashLength = 32 } = params;
   return new Promise((resolve, reject) => {
     const worker = new Worker(
       new URL('./workers/argon2.worker.ts', import.meta.url),
@@ -128,6 +132,6 @@ async function deriveKeyArgon2id(
       reject(new Error(`Argon2id worker failed: ${e.message}`));
     };
 
-    worker.postMessage({ password, salt: Array.from(salt), params });
+    worker.postMessage({ password, salt: Array.from(salt), params: { parallelism, iterations, memorySize, hashLength } });
   });
 }

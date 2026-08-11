@@ -1,4 +1,4 @@
-import { useState, useCallback, type DragEvent, type ChangeEvent } from "react";
+import { useState, useCallback, useRef, type DragEvent, type ChangeEvent } from "react";
 import { DynamicWalletClient } from "@dynamic-labs-wallet/browser";
 import { parseShares, type KeyShare } from "./shares";
 import { formatPrivateKey, detectChain, type Chain } from "./encoding";
@@ -9,16 +9,22 @@ export default function App() {
   const [share2, setShare2] = useState("");
   const [environmentId, setEnvironmentId] = useState("");
   const [password, setPassword] = useState("");
+  const [rsaPrivateKey, setRsaPrivateKey] = useState("");
   const [chain, setChain] = useState<Chain>("EVM");
   const [detectedChain, setDetectedChain] = useState<Chain | null>(null);
   const [status, setStatus] = useState<{ type: "error" | "success" | "info"; msg: string } | null>(null);
   const [exporting, setExporting] = useState(false);
-  const [dragging, setDragging] = useState<1 | 2 | null>(null);
+  const [dragging, setDragging] = useState<1 | 2 | "rsa" | null>(null);
   const [privateKey, setPrivateKey] = useState<string | null>(null);
 
+  const statusTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
   const showStatus = (type: "error" | "success" | "info", msg: string) => {
+    if (statusTimeoutRef.current) clearTimeout(statusTimeoutRef.current);
     setStatus({ type, msg });
-    if (type !== "error") setTimeout(() => setStatus(null), 4000);
+    if (type !== "error") {
+      statusTimeoutRef.current = setTimeout(() => setStatus(null), 4000);
+    }
   };
 
   const loadFile = useCallback(async (file: File, slot: 1 | 2) => {
@@ -64,6 +70,29 @@ export default function App() {
     e.target.value = "";
   };
 
+  const loadRsaKeyFile = useCallback(async (file: File) => {
+    try {
+      const text = await file.text();
+      setRsaPrivateKey(text);
+      showStatus("info", "RSA private key loaded");
+    } catch {
+      showStatus("error", "Failed to read file");
+    }
+  }, []);
+
+  const onRsaDrop = (e: DragEvent) => {
+    e.preventDefault();
+    setDragging(null);
+    const file = e.dataTransfer.files[0];
+    if (file) loadRsaKeyFile(file);
+  };
+
+  const onRsaFileInput = (e: ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    if (file) loadRsaKeyFile(file);
+    e.target.value = "";
+  };
+
   const handleExport = async () => {
     if (!environmentId.trim()) {
       showStatus("error", "Environment ID is required");
@@ -80,15 +109,16 @@ export default function App() {
 
     try {
       const decryptionKey = password || environmentId;
+      const rsaKey = rsaPrivateKey.trim() || undefined;
 
       let result1, result2;
       try {
-        result1 = await parseShares(share1, decryptionKey);
+        result1 = await parseShares(share1, decryptionKey, rsaKey);
       } catch (err) {
         throw new Error(`Share 1: ${err instanceof Error ? err.message : "parse failed"}`);
       }
       try {
-        result2 = await parseShares(share2, decryptionKey);
+        result2 = await parseShares(share2, decryptionKey, rsaKey);
       } catch (err) {
         throw new Error(`Share 2: ${err instanceof Error ? err.message : "parse failed"}`);
       }
@@ -104,6 +134,10 @@ export default function App() {
       // Prefer the chain derived from the share's derivationPath (authoritative
       // per the SDK's coin-type config); fall back to the dropdown selection.
       const chainToUse = detectChain(derivationPath) ?? chain;
+      const detectedFromPath = detectChain(derivationPath);
+      if (detectedFromPath && detectedFromPath !== detectedChain) {
+        setDetectedChain(detectedFromPath);
+      }
 
       showStatus("info", "Reconstructing private key...");
 
@@ -177,6 +211,31 @@ export default function App() {
           />
         </div>
 
+        <div className="field">
+          <div className="share-header">
+            <label htmlFor="rsaKey">RSA Private Key (PEM) <span className="optional">(optional)</span></label>
+            <label className="upload-btn">
+              Upload
+              <input type="file" accept=".txt,.pem" onChange={onRsaFileInput} hidden />
+            </label>
+          </div>
+          <div
+            className={`drop-zone ${dragging === "rsa" ? "dragging" : ""}`}
+            onDragOver={(e) => { e.preventDefault(); setDragging("rsa"); }}
+            onDragLeave={() => setDragging(null)}
+            onDrop={onRsaDrop}
+          >
+            <textarea
+              id="rsaKey"
+              placeholder="Paste PEM-encoded RSA private key — only needed to decrypt a webhook-delivered share"
+              value={rsaPrivateKey}
+              onChange={(e) => setRsaPrivateKey(e.target.value)}
+              rows={4}
+            />
+            {dragging === "rsa" && <div className="drop-overlay">Drop file here</div>}
+          </div>
+        </div>
+
         {([1, 2] as const).map((slot) => {
           const value = slot === 1 ? share1 : share2;
           const setValue = slot === 1 ? setShare1 : setShare2;
@@ -204,7 +263,11 @@ export default function App() {
               >
                 <textarea
                   id={`share${slot}`}
-                  placeholder="Paste JSON or drag & drop a file"
+                  placeholder={
+                    slot === 2
+                      ? 'Paste JSON or drag & drop a file\n\ne.g. webhook-delivered server share:\n{\n  "alg": "HYBRID-RSA-AES-256",\n  "kid": "dynamic_rsa_...",\n  "iv": "...",\n  "ct": "...",\n  "tag": "...",\n  "ek": "..."\n}'
+                      : "Paste JSON or drag & drop a file"
+                  }
                   value={value}
                   onChange={(e) => setValue(e.target.value)}
                   rows={8}

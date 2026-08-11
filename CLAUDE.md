@@ -20,9 +20,9 @@ pnpm exec vite preview # production preview at http://localhost:4173
 Single-page React app with no routing. All cryptography runs in the browser — nothing is sent to a server.
 
 **Data flow:**
-1. User provides two JSON share files (plaintext browser share + encrypted cloud backup share) and an environment ID
+1. User provides two JSON share files (plaintext browser share + encrypted cloud/2-of-2 backup share), an environment ID, and an optional RSA private key for 2-of-2 offline recovery
 2. `src/shares.ts` — `parseShares()` recursively walks any JSON structure, decrypts encrypted entries, and extracts `KeyShare[]` objects. Handles all three encryption versions (v1/v2/v3) and multiple share formats (flat, nested, combined files)
-3. `src/decrypt.ts` — `decryptData()` dispatches to Web Crypto (PBKDF2 + AES-GCM for v1/v2) or a Vite worker module (Argon2id for v3). KDF parameters are keyed off the envelope `version` field via an `ENCRYPTION_VERSIONS` table that mirrors the SDK; `metadata.encryption` is not read during decryption. The v3 worker imports `hash-wasm` as a bundled dependency — no CDN fetch required
+3. `src/decrypt.ts` — `decryptData()` dispatches to Web Crypto (PBKDF2 + AES-GCM for v1/v2) or a Vite worker module (Argon2id for v3). KDF parameters are read from the file's `metadata.encryption` when present (Argon2id work factors and PBKDF2 iteration count), falling back to the `ENCRYPTION_VERSIONS` table that mirrors the SDK. The v3 worker imports `hash-wasm` as a bundled dependency — no CDN fetch required
 4. `src/encoding.ts` — `detectChain()` maps the derivation path's SLIP-44 coin type to a chain; `formatPrivateKey()` encodes the exported key per chain (EVM → 0x hex, SVM → base58)
 5. `src/App.tsx` — auto-detects the chain from the shares, then calls `DynamicWalletClient.offlineExportKey()` from `@dynamic-labs-wallet/browser` to reconstruct the private key via MPC from the collected shares
 
@@ -32,7 +32,7 @@ Single-page React app with no routing. All cryptography runs in the browser — 
 
 **Argon2id (v3) is fully bundled** — `hash-wasm` is a production dependency imported by `src/workers/argon2.worker.ts`. No CDN fetch occurs; the app works offline for all encryption versions.
 
-**Encryption versions** in share files (parameters keyed off `version`, mirroring the SDK's `ENCRYPTION_VERSIONS`):
+**Encryption versions** in share files (default parameters from `version`, mirroring the SDK's `ENCRYPTION_VERSIONS`; `metadata.encryption` can override Argon2id work factors and PBKDF2 iteration count):
 | Version | KDF | Parameters |
 |---------|-----|------------|
 | v1 | PBKDF2-SHA256 | 100,000 iterations |

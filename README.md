@@ -12,6 +12,15 @@ Dynamic uses MPC (Multi-Party Computation) with a **2-of-3 threshold signature s
 
 Any **2 of the 3 shares** can reconstruct the full private key. This is the foundation of the offline export flow.
 
+## 2-of-2 offline recovery (newer flow)
+
+Dynamic's **offline recovery** feature mints an independent **2-of-2** share set instead of the classic 2-of-3 above:
+
+1. **Client share** — uploaded to the user's Google Drive, encrypted the same way as the classic backup share (password/environment-ID-derived AES-GCM key)
+2. **Server share** — delivered to the developer's webhook, encrypted to an RSA public key the developer supplied (`HYBRID-RSA-AES-256`: a random AES-256-GCM key encrypts the payload, and that AES key is wrapped with RSA-OAEP for the developer)
+
+This demo also accepts this share set: load the Google Drive share and the webhook-delivered share into the two share slots, and paste the developer's RSA private key (PEM) into the "RSA Private Key" field so the tool can unwrap the webhook share. Format detection is automatic — each slot works with either share type.
+
 > **Important:** the two shares must come from the same key epoch. If the wallet
 > was reshared (e.g. adding a cloud backup after the fact), an older exported
 > share no longer lies on the current polynomial and reconstruction will fail
@@ -23,10 +32,11 @@ Any **2 of the 3 shares** can reconstruct the full private key. This is the foun
 This demo takes the two user-controlled shares and reconstructs the full private key:
 
 1. **Paste or upload** the downloaded browser share (plaintext `.json`)
-2. **Paste or upload** the Google Drive / iCloud backup share (encrypted `.json`)
-3. **Enter your environment ID** (used to decrypt the backup when no password was set)
-4. **Click Export** — the tool decrypts the backup share, combines both shares
-   using Dynamic's MPC SDK, and displays your private key
+2. **Paste or upload** the Google Drive / iCloud backup share (encrypted `.json` — find it in your Google Drive)
+3. **Enter your environment ID** (used to decrypt the backup if no password was set)
+4. **Paste or upload** the webhook-delivered server share for 2-of-2 offline recovery (or use the second share slot)
+5. **Paste the RSA private key** (PEM) if decrypting a 2-of-2 webhook share
+6. **Click Export** — the tool decrypts the backup/webhook share, combines both shares using Dynamic's MPC SDK, and displays your private key
 
 Everything runs in the browser. No data leaves your machine.
 
@@ -56,6 +66,20 @@ The `.json` file saved during the backup setup flow:
 }
 ```
 
+### Webhook-delivered server share (2-of-2 offline recovery)
+
+This is the JSON payload Dynamic POSTs to the developer's webhook. It looks like:
+
+```json
+{
+  "alg": "HYBRID-RSA-AES-256",
+  "kid": "dynamic_rsa_...",
+  "iv": "...", "ct": "...", "tag": "...", "ek": "..."
+}
+```
+
+Decrypting it requires the developer's RSA private key (PKCS8 PEM) — the counterpart to the RSA public key configured for the webhook.
+
 ## Output format
 
 The reconstructed key is displayed in each chain's conventional import format:
@@ -67,16 +91,18 @@ The reconstructed key is displayed in each chain's conventional import format:
 ## How decryption works
 
 The encrypted backup share uses AES-256-GCM with a key derived from your
-password (or the environment ID as fallback). All decryption parameters are
-determined **solely by the envelope's `version` field**, mirroring the SDK's
-`ENCRYPTION_VERSIONS` table — the file's `metadata.encryption` block is
-informational and is not read during decryption.
+password (or the environment ID as fallback). Parameters default to the
+`ENCRYPTION_VERSIONS` constants for the share's `version`, but the file's
+`metadata.encryption` block is read when present (Argon2id work factors and
+the PBKDF2 iteration count) to ensure correct decryption.
 
 | Version | Key derivation | Parameters |
 |---------|----------------|------------|
 | v1      | PBKDF2-SHA256  | 100,000 iterations |
 | v2      | PBKDF2-SHA256  | 1,000,000 iterations |
 | v3      | Argon2id       | 3 iterations, 64 MB memory, parallelism 2 |
+
+The webhook-delivered server share uses a different scheme entirely: the AES key is wrapped with **RSA-OAEP (SHA-256)** to the developer's RSA public key. The tool unwraps it with the supplied RSA private key, then decrypts the payload with **AES-256-GCM** (ciphertext and auth tag are delivered separately and concatenated before decryption).
 
 PBKDF2 (v1/v2) runs on the native Web Crypto API. Argon2id (v3) runs in a Web
 Worker via the bundled `hash-wasm` package — no CDN fetch, so the app works
