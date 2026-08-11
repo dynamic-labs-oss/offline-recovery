@@ -39,12 +39,5 @@
     "vite": "7.3.6",
     "vite-plugin-top-level-await": "1.6.0",
     "vitest": "4.1.9"
-  },
-  "pnpm": {
-    "onlyBuiltDependencies": [
-      "@swc/core",
-      "esbuild",
-      "tsl-apple-cloudkit"
-    ]
   }
 }
