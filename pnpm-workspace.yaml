@@ -1,0 +1,4 @@
+overrides:
+  caniuse-lite: 1.0.30001797
+  node-releases: 2.0.49
+  electron-to-chromium: 1.5.380
