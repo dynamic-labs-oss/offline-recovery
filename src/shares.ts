@@ -1,4 +1,5 @@
-import { decryptData } from "./decrypt";
+import { decryptData, type Argon2Params } from "./decrypt";
+import { decryptHybridRsa, type HybridRsaEnvelope } from "./hybridRsaDecrypt";
 
 export interface KeyShare {
   pubkey: unknown;
@@ -8,6 +9,11 @@ export interface KeyShare {
 export interface ParseResult {
   shares: KeyShare[];
   derivationPath?: unknown;
+}
+
+interface RecoveryBundle {
+  derivationPath?: unknown;
+  serverKeyShare: string;
 }
 
 /**
@@ -39,7 +45,8 @@ function normalizePubkey(pubkey: unknown): unknown {
  */
 async function decryptShare(
   base64Data: string,
-  decryptionKey: string
+  decryptionKey: string,
+  argon2Params?: Argon2Params
 ): Promise<unknown> {
   const decoded = JSON.parse(atob(base64Data));
   const version = decoded.encryptionVersion || decoded.version;
@@ -48,7 +55,8 @@ async function decryptShare(
     decryptionKey,
     decoded.salt,
     decoded.iv,
-    version
+    version,
+    argon2Params
   );
   return JSON.parse(decrypted);
 }
@@ -120,7 +128,8 @@ function findDerivationPath(obj: unknown): unknown | undefined {
  */
 export async function parseShares(
   input: string,
-  decryptionKey?: string
+  decryptionKey?: string,
+  rsaPrivateKeyPem?: string
 ): Promise<ParseResult> {
   const trimmed = input.trim();
   if (!trimmed) return { shares: [] };
@@ -132,13 +141,19 @@ export async function parseShares(
     throw new Error("Invalid JSON input");
   }
 
-  return extractFromParsed(parsed, decryptionKey);
+  return extractFromParsed(parsed, decryptionKey, rsaPrivateKeyPem);
 }
 
 async function extractFromParsed(
   parsed: unknown,
-  decryptionKey?: string
+  decryptionKey?: string,
+  rsaPrivateKeyPem?: string
 ): Promise<ParseResult> {
+  const envelope = findHybridRsaEnvelope(parsed);
+  if (envelope) {
+    return extractFromHybridRsaEnvelope(envelope, rsaPrivateKeyPem);
+  }
+
   // First, handle any encrypted shares by decrypting them in-place
   const decrypted = await decryptAllEncrypted(parsed, decryptionKey);
 
@@ -146,7 +161,63 @@ async function extractFromParsed(
   const shares = extractAllShares(decrypted);
   const derivationPath = findDerivationPath(decrypted);
 
+  if (shares.length === 0) {
+    throw new Error("No key share found — check the JSON matches an expected share format");
+  }
+
   return { shares, derivationPath };
+}
+
+/**
+ * Recursively search the parsed structure for a HYBRID-RSA-AES-256 envelope, however
+ * deeply it's nested (e.g. the bare envelope, `encryptedRecoveryShare`, or the full
+ * `data.encryptedRecoveryShare` webhook body).
+ */
+function findHybridRsaEnvelope(obj: unknown): HybridRsaEnvelope | null {
+  if (!obj || typeof obj !== "object") return null;
+
+  if (!Array.isArray(obj) && (obj as Record<string, unknown>).alg === "HYBRID-RSA-AES-256") {
+    return obj as unknown as HybridRsaEnvelope;
+  }
+
+  const values = Array.isArray(obj) ? obj : Object.values(obj as Record<string, unknown>);
+  for (const value of values) {
+    const found = findHybridRsaEnvelope(value);
+    if (found) return found;
+  }
+
+  return null;
+}
+
+/**
+ * Decrypt a webhook-delivered offline-recovery server share (HYBRID-RSA-AES-256 envelope)
+ * and extract its {pubkey, secretShare} KeyShare.
+ */
+async function extractFromHybridRsaEnvelope(
+  envelope: HybridRsaEnvelope,
+  rsaPrivateKeyPem?: string
+): Promise<ParseResult> {
+  if (!rsaPrivateKeyPem) {
+    throw new Error("RSA private key (PEM) required to decrypt this share");
+  }
+
+  let recoveryBundle: RecoveryBundle;
+  try {
+    recoveryBundle = (await decryptHybridRsa(envelope, rsaPrivateKeyPem)) as RecoveryBundle;
+  } catch (err) {
+    console.error("[offline-export] Failed to decrypt HYBRID-RSA-AES-256 webhook share:", err);
+    const kid = envelope.kid ? ` (kid: ${envelope.kid})` : "";
+    throw new Error(`Decryption failed — check that the RSA private key matches the one registered for this webhook${kid}`);
+  }
+
+  const parsedShare = extractShareFromObject(JSON.parse(recoveryBundle.serverKeyShare));
+  if (!parsedShare) {
+    throw new Error("Decrypted server key share missing pubkey/secretShare");
+  }
+
+  console.log("[offline-export] Decrypted HYBRID-RSA-AES-256 webhook share");
+
+  return { shares: [parsedShare], derivationPath: recoveryBundle.derivationPath };
 }
 
 /**
@@ -163,9 +234,20 @@ async function decryptAllEncrypted(parsed: unknown, decryptionKey?: string): Pro
   const obj = parsed as Record<string, unknown>;
 
   // If this object has a keyShares array, process each entry.
-  // KDF params are derived from each envelope's `version` field inside
-  // decryptData — we do not read metadata.encryption (see decrypt.ts).
+  // KDF params are read from the file's metadata.encryption when present,
+  // falling back to the version constants inside decryptData.
   if (Array.isArray(obj.keyShares)) {
+    const meta = obj.metadata as Record<string, unknown> | undefined;
+    const enc = meta?.encryption as Record<string, unknown> | undefined;
+    const argon2Params: Argon2Params | undefined = enc
+      ? {
+          parallelism: typeof enc.parallelism === "number" ? enc.parallelism : undefined,
+          iterations: typeof enc.iterations === "number" ? enc.iterations : undefined,
+          memorySize: typeof enc.memorySize === "number" ? enc.memorySize : undefined,
+          hashLength: typeof enc.hashLength === "number" ? enc.hashLength : undefined,
+        }
+      : undefined;
+
     const processedShares = await Promise.all(
       obj.keyShares.map(async (item: unknown) => {
         if (typeof item === "string") {
@@ -173,7 +255,7 @@ async function decryptAllEncrypted(parsed: unknown, decryptionKey?: string): Pro
             throw new Error("Encrypted share detected — password or environment ID required");
           }
           try {
-            return await decryptShare(item, decryptionKey);
+            return await decryptShare(item, decryptionKey, argon2Params);
           } catch (err) {
             console.error("[offline-export] Failed to decrypt share:", err);
             throw err;
